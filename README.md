@@ -9,6 +9,20 @@ conversation, and **audit** everything.
 > Source-available (MIT). Self-hosted: tool calls are evaluated by *your*
 > AxonFlow deployment — no data leaves your infrastructure.
 
+## Try it in one minute, no deployment
+
+**AxonFlow Agent Guardrails** is AxonFlow's hosted MCP connector at `https://mcp.getaxonflow.com/mcp`. Add it to your assistant and sign in with your email address. You do not need an AxonFlow deployment, policies or agents first; your first connection creates a Hosted organization with a monthly trial, and no card is needed.
+
+**[Add to Claude](https://claude.ai/directory/connectors/axonflow)** · **[Add to Cursor](https://cursor.com/install-mcp?name=axonflow&config=eyJ1cmwiOiJodHRwczovL21jcC5nZXRheG9uZmxvdy5jb20vbWNwIn0%3D)**
+
+It gives your assistant four read-only checks: review an MCP or agent setup for risky tools and secrets written into the configuration, mask personal data and secrets in text, check whether an agent action would be allowed, blocked or need approval (with the rule that decided it), and list the rule sets it checks against.
+
+**Add to Claude** opens the connector's listing in the Claude directory. Once it is added to your claude.ai account, it is available in Claude Desktop too.
+
+Every answer from the connector is **advisory**: it says what AxonFlow's built-in rules would decide. To enforce policy on your own internal MCP servers' tool calls, use this extension with your AxonFlow deployment, as described below. See the [connector reference](https://docs.getaxonflow.com/docs/mcp/public-connector/).
+
+---
+
 ## Quickstart
 
 ```text
