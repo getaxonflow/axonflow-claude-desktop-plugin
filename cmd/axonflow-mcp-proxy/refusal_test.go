@@ -81,7 +81,7 @@ func TestRefusalMessage_EachStatusNamesItsCause(t *testing.T) {
 		{"429 neither envelope nor Retry-After", clientError{StatusCode: 429, Body: wirePerMinute429},
 			"policy service refused the request: a rate limit was reached (HTTP 429): Rate limit exceeded (60 req/min). Try again shortly."},
 		{"429 malformed resets_at, non-numeric Retry-After", clientError{StatusCode: 429, Body: `{"error":"quota","resets_at":"tomorrow-ish"}`, RetryAfter: "soon"},
-			`policy service refused the request: a rate limit was reached (HTTP 429, resets_at "tomorrow-ish" (not a date)): quota`},
+			"policy service refused the request: a rate limit was reached (HTTP 429): quota"},
 		{"429 present-but-empty limit_type and resets_at", clientError{StatusCode: 429, Body: `{"error":"quota","limit_type":"","resets_at":""}`},
 			"policy service refused the request: a rate limit was reached (HTTP 429): quota"},
 		{"429 non-string limit_type", clientError{StatusCode: 429, Body: `{"error":"quota","limit_type":7}`},
@@ -511,5 +511,67 @@ func TestResponseGovernanceRefusal_IgnoresPlanFields(t *testing.T) {
 	got := responseGovernanceRefusalMessage(&clientError{StatusCode: 429, Body: wireHostedTeamMonthly429})
 	if strings.Contains(got, "Hosted Team") || strings.Contains(got, "saas-pricing") {
 		t.Fatalf("response governance must not read the error body: %s", got)
+	}
+}
+
+func TestRefusalMessage_FeatureGateNeverPrintsAResetTime(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ce   clientError
+		want string
+	}{
+		{"older server", clientError{StatusCode: 403, Body: `{"error":"x","limit_type":"feature_pro_only","resets_at":"2027-01-01T00:00:00Z"}`},
+			`policy service refused the request: a tier limit was reached (HTTP 403, limit_type "feature_pro_only"): x`},
+		{"plan named", clientError{StatusCode: 403, Body: `{"error":"x","limit_type":"feature_pro_only","plan_display_name":"Hosted Starter","resets_at":"2027-01-01T00:00:00Z","period_resets_at":"2027-01-01T00:00:00Z"}`},
+			`policy service refused the request (HTTP 403, limit_type "feature_pro_only"). This tool call was refused: Hosted Starter reached a limit.`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := tc.ce
+			got := refusalMessage("policy service", &ce)
+			if got != tc.want || strings.Contains(got, "resets") {
+				t.Errorf("refusalMessage:\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefusalMessage_InvalidResetsAtIsNotEchoed(t *testing.T) {
+	for _, v := range []string{
+		"2027-01-01T" + strings.Repeat(":", 1<<20) + "Z",
+		"2027-01-01T:Z",
+		"9999-99-99T99:99:99Z",
+		"2027-02-29T00:00:00Z",
+		"tomorrow-ish",
+	} {
+		body, err := json.Marshal(map[string]string{"error": "quota", "limit_type": "daily_quota", "resets_at": v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := refusalMessage("policy service", &clientError{StatusCode: 429, Body: string(body)})
+		want := `policy service refused the request: a rate limit was reached (HTTP 429, limit_type "daily_quota"): quota`
+		if got != want {
+			t.Errorf("resets_at %.40q:\n got: %.400s\nwant: %s", v, got, want)
+		}
+	}
+}
+
+func TestValidResetTime_DatesAndOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"2027-01-01T00:00:00Z", true},
+		{"2028-02-29T00:00:00Z", true},
+		{"2027-02-29T00:00:00Z", false},
+		{"2027-02-31T00:00:00Z", false},
+		{"2027-01-01T00:00:00+23:59", true},
+		{"2027-01-01T00:00:00-05:30", true},
+		{"2027-01-01T00:00:00+24:00", false},
+		{"2027-01-01T00:00:00+99:99", false},
+		{"2027-01-01T00:00:00+12:60", false},
+	} {
+		if got := validResetTime(tc.in); got != tc.want {
+			t.Errorf("validResetTime(%q) = %v, want %v", tc.in, got, tc.want)
+		}
 	}
 }

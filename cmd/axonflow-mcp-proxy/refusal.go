@@ -32,6 +32,10 @@ const maxRefusalTextRunes = 300
 // credential rejection into a -32001 policy deny.
 func refusalMessage(subject string, ce *clientError) string {
 	said, limitType, resetsAt := platformErrorText(ce.Body)
+	// A feature gate is not a period limit, so it never prints a reset time.
+	if strings.HasPrefix(limitType, "feature_") {
+		resetsAt = ""
+	}
 	limit := limitSuffix(limitType, resetsAt, ce.RetryAfter)
 	plan, periodResetsAt, upgradeURL := planFields(ce.Body)
 	if plan != "" && (ce.StatusCode == 429 || (limitType != "" && ce.StatusCode != 401 && ce.StatusCode != 402)) {
@@ -129,7 +133,7 @@ func platformErrorText(body string) (text, limitType, resetsAt string) {
 const hostedPricingURL = "https://getaxonflow.com/saas-pricing/"
 
 var (
-	resetTimePattern  = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})$`)
+	resetTimePattern  = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
 	upgradeURLPattern = regexp.MustCompile(`^https://([a-z0-9][a-z0-9-]*\.)*getaxonflow\.com(/[A-Za-z0-9._~/?=&%-]*)?$`)
 )
 
@@ -141,7 +145,9 @@ const (
 )
 
 // validResetTime reports whether s is a reset time that may be printed: at
-// most 40 bytes, the exact RFC 3339 shape, and a real date and time.
+// most 40 bytes, the exact RFC 3339 shape with an offset of at most 23:59, and
+// a real date and time (time.Parse rejects 2027-02-29 and 02-31; the pattern
+// rejects offsets such as +24:00 and +12:60, which time.Parse accepts).
 func validResetTime(s string) bool {
 	if len(s) > maxResetTimeLen || !resetTimePattern.MatchString(s) {
 		return false
@@ -206,20 +212,17 @@ func jsonString(raw json.RawMessage) string {
 }
 
 // limitSuffix renders `, limit_type "daily_quota", resets at <time>, retry
-// after 30 s` from whichever parts are present. A resets_at that is not an
-// RFC 3339 time is quoted as given and marked; a Retry-After that is not a
+// after 30 s` from whichever parts are present. A resets_at that
+// validResetTime rejects is omitted, never echoed; a Retry-After that is not a
 // whole number of seconds is omitted.
 func limitSuffix(limitType, resetsAt, retryAfter string) string {
 	var parts []string
 	if limitType != "" {
 		parts = append(parts, fmt.Sprintf("limit_type %q", limitType))
 	}
-	if resetsAt != "" {
-		if validResetTime(resetsAt) {
-			parts = append(parts, "resets at "+resetsAt)
-		} else {
-			parts = append(parts, fmt.Sprintf("resets_at %q (not a date)", resetsAt))
-		}
+	// A resets_at that is not a valid reset time is not printed at all.
+	if validResetTime(resetsAt) {
+		parts = append(parts, "resets at "+resetsAt)
 	}
 	if ra := strings.TrimSpace(retryAfter); ra != "" && isAllDigits(ra) {
 		parts = append(parts, "retry after "+ra+" s")
