@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -32,6 +33,16 @@ const maxRefusalTextRunes = 300
 func refusalMessage(subject string, ce *clientError) string {
 	said, limitType, resetsAt := platformErrorText(ce.Body)
 	limit := limitSuffix(limitType, resetsAt, ce.RetryAfter)
+	plan, periodResetsAt, upgradeURL := planFields(ce.Body)
+	if plan != "" && (ce.StatusCode == 429 || (limitType != "" && ce.StatusCode != 401 && ce.StatusCode != 402)) {
+		// A server that names the plan gets a notice that names it. An older
+		// server (no plan_display_name) keeps the wording below, unchanged.
+		until := "the limit resets"
+		if periodResetsAt != "" && limitType != "per_minute" && limitType != "rate_limited" {
+			until = periodResetsAt
+		}
+		return fmt.Sprintf("%s refused the request: your %s plan reached its limit (HTTP %d%s). AxonFlow is not governing calls until %s or an upgrade: %s", subject, plan, ce.StatusCode, limit, until, upgradeURL)
+	}
 	switch {
 	case ce.StatusCode == 401:
 		return fmt.Sprintf("%s rejected the proxy's credentials (HTTP 401): %s. Check AXONFLOW_CLIENT_ID, AXONFLOW_CLIENT_SECRET and AXONFLOW_USER_TOKEN", subject, strings.TrimRight(said, "."))
@@ -106,6 +117,53 @@ func platformErrorText(body string) (text, limitType, resetsAt string) {
 		text = "(the response carried no error text)"
 	}
 	return text, limitType, resetsAt
+}
+
+// hostedPricingURL is printed when the envelope's upgrade_url is absent or not
+// an https getaxonflow.com link.
+const hostedPricingURL = "https://getaxonflow.com/saas-pricing/"
+
+var (
+	periodResetsAtPattern = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:.]+(Z|[+-][0-9:]+)$`)
+	upgradeURLPattern     = regexp.MustCompile(`^https://([a-z0-9-]+\.)*getaxonflow\.com(/[A-Za-z0-9._~/?=&%-]*)?$`)
+)
+
+// planFields reads the plan fields of a Hosted limit envelope, each checked
+// before it can be printed: plan_display_name keeps only ASCII letters, digits
+// and single spaces (at most 40 characters, "" when nothing is left);
+// period_resets_at is kept only when it is an RFC 3339-shaped time; upgrade_url
+// only when it is an https link on getaxonflow.com, and the Hosted pricing page
+// otherwise. A raw server value is never returned.
+func planFields(body string) (plan, periodResetsAt, upgradeURL string) {
+	upgradeURL = hostedPricingURL
+	var parsed map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &parsed) != nil {
+		return "", "", upgradeURL
+	}
+	plan = cleanPlanName(jsonString(parsed["plan_display_name"]))
+	if p := jsonString(parsed["period_resets_at"]); periodResetsAtPattern.MatchString(p) {
+		periodResetsAt = p
+	}
+	if u := jsonString(parsed["upgrade_url"]); upgradeURLPattern.MatchString(u) {
+		upgradeURL = u
+	}
+	return plan, periodResetsAt, upgradeURL
+}
+
+// cleanPlanName keeps only [A-Za-z0-9 ] from a plan name, collapses and trims
+// spaces, and caps the result at 40 characters.
+func cleanPlanName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Join(strings.Fields(b.String()), " ")
+	if len(out) > 40 {
+		out = strings.TrimSpace(out[:40])
+	}
+	return out
 }
 
 // jsonIsString reports whether a raw JSON value is a string. A JSON null is

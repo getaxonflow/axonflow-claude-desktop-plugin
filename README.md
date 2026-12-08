@@ -37,9 +37,22 @@ Every answer from the connector is **advisory**: it says what AxonFlow's built-i
 That's it. Every `tools/call` is now checked against AxonFlow Decision Mode
 before it runs.
 
-### Hosted Starter account and credential
+### Hosted plans
 
-If your organization is eligible for the current Hosted Starter cohort, begin at [the Hosted account page](https://portal.try.getaxonflow.com/hosted/start): verify your email, review the plan, and activate the account. If enrollment is not offered, use a self-hosted AxonFlow endpoint or wait until Hosted enrollment opens more broadly. In the Portal, download the Hosted API link command, run it locally, and approve its code from your signed-in owner session. It saves a separate revocable client credential in a protected `~/.config/axonflow/hosted-api.json` file. The Desktop proxy does not create a Hosted tenant or call anonymous `/api/v1/register`.
+Hosted has four plans, all billed monthly. The paid plans carry a 14-day refund. Prices and plan details: [getaxonflow.com/saas-pricing](https://getaxonflow.com/saas-pricing/).
+
+| Plan | Price | Governed events | Requests per minute | Seats | Audit retention | Cases |
+|------|-------|-----------------|---------------------|-------|-----------------|-------|
+| Free | $0 | 1,000 per UTC day | 25 | 1 | 3 days | not included |
+| Hosted Starter | $9.99/month | 100,000 per month | 120 | 2 | 30 days | 100 per month |
+| Hosted Team | $99.99/month | 1,500,000 per month | 750 | 5 | 90 days | 2,000 per month |
+| Hosted Scale | $499.99/month | 10,000,000 per month | 5,000 | 25 | 365 days | 20,000 per month |
+
+At a limit, AxonFlow stops governing that account until the period resets (the UTC month for paid plans, the UTC day for Free) or until an upgrade. This proxy fails closed, so it refuses the tool call with JSON-RPC `-32003` instead of running it ungoverned. When the server names the plan, the refusal names it too, with the time governance resumes and the upgrade link.
+
+### Hosted account and credential
+
+If your organization is eligible for Hosted enrollment, begin at [the Hosted account page](https://portal.try.getaxonflow.com/hosted/start): verify your email, review the plan, and activate the account. If enrollment is not offered, use a self-hosted AxonFlow endpoint or wait until Hosted enrollment opens more broadly. In the Portal, download the Hosted API link command, run it locally, and approve its code from your signed-in owner session. It saves a separate revocable client credential in a protected `~/.config/axonflow/hosted-api.json` file. The Desktop proxy does not create a Hosted tenant or call anonymous `/api/v1/register`.
 
 In the Desktop Extension configuration, set **AxonFlow endpoint** from the file's `endpoint` (normally `https://try.getaxonflow.com`), **Client ID** and **Tenant ID** to its `clientId`, and **Client secret** to its `clientSecret`. Leave Org ID empty unless your deployment owner instructs otherwise, and keep Fail mode `closed` for governed Hosted use. The proxy defaults response redaction to `always`; there is no Response redaction field in the Desktop Extension configuration. If your deployment owner needs a different proxy setting, configure `AXONFLOW_REDACT_RESPONSES` in the proxy environment. Do not enter your Portal password or a Stripe value as the client secret. A 402 payment refusal or 429 allowance refusal blocks the tool call; resolve the plan or allowance in the Portal before retrying. Use one linked credential per installation so the owner can revoke it independently.
 

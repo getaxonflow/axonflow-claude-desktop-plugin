@@ -417,3 +417,48 @@ func TestEnforce_CheckOutputRefusalsAreNamed(t *testing.T) {
 		}
 	}
 }
+
+// SPEC-DERIVED: the Hosted limit envelope with the plan fields (plan,
+// plan_display_name, limit, limit_reached_at, period_resets_at, upgrade_url);
+// limit_type is unchanged from the older envelope.
+const wireHostedTeamMonthly429 = `{"error":"Monthly governed-event allowance reached.","limit_type":"monthly_governed_events","plan":"hosted_team","plan_display_name":"Hosted Team","limit":1500000,"limit_reached_at":"2026-12-20T10:00:00Z","period_resets_at":"2027-01-01T00:00:00Z","upgrade_url":"https://getaxonflow.com/saas-pricing/"}`
+
+func TestRefusalMessage_NamesThePlan(t *testing.T) {
+	cases := []struct {
+		name string
+		ce   clientError
+		want string
+	}{
+		{"plan named, governance resumes at period_resets_at", clientError{StatusCode: 429, Body: wireHostedTeamMonthly429},
+			`policy service refused the request: your Hosted Team plan reached its limit (HTTP 429, limit_type "monthly_governed_events"). AxonFlow is not governing calls until 2027-01-01T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/`},
+		{"Free plan, daily quota", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"daily_quota","plan":"free","plan_display_name":"Free","period_resets_at":"2026-12-09T00:00:00Z","upgrade_url":"https://getaxonflow.com/saas-pricing/"}`},
+			`policy service refused the request: your Free plan reached its limit (HTTP 429, limit_type "daily_quota"). AxonFlow is not governing calls until 2026-12-09T00:00:00Z or an upgrade: https://getaxonflow.com/saas-pricing/`},
+		{"per-minute keeps the short reset wording", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"per_minute","plan_display_name":"Hosted Starter","period_resets_at":"2027-01-01T00:00:00Z"}`, RetryAfter: "30"},
+			`policy service refused the request: your Hosted Starter plan reached its limit (HTTP 429, limit_type "per_minute", retry after 30 s). AxonFlow is not governing calls until the limit resets or an upgrade: https://getaxonflow.com/saas-pricing/`},
+		{"no period_resets_at", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"monthly_governed_events","plan_display_name":"Hosted Scale"}`},
+			`policy service refused the request: your Hosted Scale plan reached its limit (HTTP 429, limit_type "monthly_governed_events"). AxonFlow is not governing calls until the limit resets or an upgrade: https://getaxonflow.com/saas-pricing/`},
+		{"hostile plan name, reset time and upgrade_url are not printed raw", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"monthly_governed_events","plan_display_name":"Hosted\u001b[31m Team‮ <script>  extra words that run well past forty characters","period_resets_at":"2027-01-01T00:00:00Z\nrm -rf","upgrade_url":"https://getaxonflow.com.evil.example/pay"}`},
+			`policy service refused the request: your Hosted31m Team script extra words that r plan reached its limit (HTTP 429, limit_type "monthly_governed_events"). AxonFlow is not governing calls until the limit resets or an upgrade: https://getaxonflow.com/saas-pricing/`},
+		{"a plan name with nothing printable falls back", clientError{StatusCode: 429, Body: `{"error":"quota","limit_type":"daily_quota","plan_display_name":"‮<>!"}`},
+			`policy service refused the request: a rate limit was reached (HTTP 429, limit_type "daily_quota"): quota`},
+		{"older server without plan_display_name keeps the current wording", clientError{StatusCode: 429, Body: wireDailyQuota429, RetryAfter: "3600"},
+			`policy service refused the request: a rate limit was reached (HTTP 429, limit_type "daily_quota", resets at 2026-09-17T00:00:00Z, retry after 3600 s): Daily request limit reached. Resets at midnight UTC.`},
+		{"a 402 is not described as a plan limit", clientError{StatusCode: 402, Body: `{"error":"no plan","plan_display_name":"Hosted Team"}`},
+			"policy service refused the request: a tier limit of this deployment was reached (HTTP 402): no plan"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := tc.ce
+			if got := refusalMessage("policy service", &ce); got != tc.want {
+				t.Errorf("refusalMessage:\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResponseGovernanceRefusal_IgnoresPlanFields(t *testing.T) {
+	got := responseGovernanceRefusalMessage(&clientError{StatusCode: 429, Body: wireHostedTeamMonthly429})
+	if strings.Contains(got, "Hosted Team") || strings.Contains(got, "saas-pricing") {
+		t.Fatalf("response governance must not read the error body: %s", got)
+	}
+}
