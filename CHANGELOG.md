@@ -6,7 +6,13 @@ and the project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Changed
+
+- A limit refusal from a server that names the plan now names it: "This tool call was refused: Hosted Team limit reached; it resumes at <time> or with an upgrade: <link>". The resume time is `period_resets_at` (not used for per-minute limits), and a feature gate says only that the plan reached a limit. The plan name keeps only letters, digits and spaces (at most 40 characters); the reset time is printed only when it is at most 40 characters, in the exact RFC 3339 shape with an offset of at most 23:59, and a real date and time; the upgrade link only when it is at most 200 characters and an https link on getaxonflow.com (the Hosted pricing page otherwise). A server without `plan_display_name` gets the previous wording. A `resets_at` that fails these checks is no longer echoed in a refusal, and a feature gate never shows a reset time. The refusal stays JSON-RPC `-32003` and the tool call is still not run.
+
 ### Documentation
+
+- The README lists the four Hosted plans (Free, Hosted Starter, Hosted Team, Hosted Scale) and what happens at a limit.
 
 - Explain verified Hosted Starter signup and the separate Portal-linked API credential for the Desktop extension; keep governed calls fail-closed.
 

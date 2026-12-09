@@ -81,7 +81,7 @@ func TestRefusalMessage_EachStatusNamesItsCause(t *testing.T) {
 		{"429 neither envelope nor Retry-After", clientError{StatusCode: 429, Body: wirePerMinute429},
 			"policy service refused the request: a rate limit was reached (HTTP 429): Rate limit exceeded (60 req/min). Try again shortly."},
 		{"429 malformed resets_at, non-numeric Retry-After", clientError{StatusCode: 429, Body: `{"error":"quota","resets_at":"tomorrow-ish"}`, RetryAfter: "soon"},
-			`policy service refused the request: a rate limit was reached (HTTP 429, resets_at "tomorrow-ish" (not a date)): quota`},
+			"policy service refused the request: a rate limit was reached (HTTP 429): quota"},
 		{"429 present-but-empty limit_type and resets_at", clientError{StatusCode: 429, Body: `{"error":"quota","limit_type":"","resets_at":""}`},
 			"policy service refused the request: a rate limit was reached (HTTP 429): quota"},
 		{"429 non-string limit_type", clientError{StatusCode: 429, Body: `{"error":"quota","limit_type":7}`},
@@ -414,6 +414,164 @@ func TestEnforce_CheckOutputRefusalsAreNamed(t *testing.T) {
 					t.Fatalf("got %d %q\nwant %d %q", e.Code, e.Message, tc.wantCode, tc.want)
 				}
 			})
+		}
+	}
+}
+
+// SPEC-DERIVED: the Hosted limit envelope with the plan fields (plan,
+// plan_display_name, limit, limit_reached_at, period_resets_at, upgrade_url);
+// limit_type is unchanged from the older envelope.
+const wireHostedTeamMonthly429 = `{"error":"Monthly governed-event allowance reached.","limit_type":"monthly_governed_events","plan":"hosted_team","plan_display_name":"Hosted Team","limit":1500000,"limit_reached_at":"2026-12-20T10:00:00Z","period_resets_at":"2027-01-01T00:00:00Z","upgrade_url":"https://getaxonflow.com/saas-pricing/"}`
+
+func TestRefusalMessage_NamesThePlan(t *testing.T) {
+	const pricing = "https://getaxonflow.com/saas-pricing/"
+	cases := []struct {
+		name string
+		ce   clientError
+		want string
+	}{
+		{"plan named, resumes at period_resets_at", clientError{StatusCode: 429, Body: wireHostedTeamMonthly429},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Team limit reached; it resumes at 2027-01-01T00:00:00Z or with an upgrade: ` + pricing},
+		{"Free plan, daily quota", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"daily_quota","plan":"free","plan_display_name":"Free","period_resets_at":"2026-12-09T00:00:00Z","upgrade_url":"https://getaxonflow.com/saas-pricing/"}`},
+			`policy service refused the request (HTTP 429, limit_type "daily_quota"). This tool call was refused: Free limit reached; it resumes at 2026-12-09T00:00:00Z or with an upgrade: ` + pricing},
+		{"fractional seconds and an offset are a valid reset time", clientError{StatusCode: 429, Body: `{"limit_type":"monthly_governed_events","plan_display_name":"Hosted Scale","period_resets_at":"2027-01-01T00:00:00.123456789+05:30"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Scale limit reached; it resumes at 2027-01-01T00:00:00.123456789+05:30 or with an upgrade: ` + pricing},
+		{"per-minute does not use period_resets_at", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"per_minute","plan_display_name":"Hosted Starter","period_resets_at":"2027-01-01T00:00:00Z"}`, RetryAfter: "30"},
+			`policy service refused the request (HTTP 429, limit_type "per_minute", retry after 30 s). This tool call was refused: Hosted Starter limit reached; it resumes after the limit resets or with an upgrade: ` + pricing},
+		{"no period_resets_at", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"monthly_governed_events","plan_display_name":"Hosted Scale"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Scale limit reached; it resumes after the limit resets or with an upgrade: ` + pricing},
+		{"reset time with an empty clock", clientError{StatusCode: 429, Body: `{"limit_type":"monthly_governed_events","plan_display_name":"Hosted Team","period_resets_at":"2027-01-01T:Z"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Team limit reached; it resumes after the limit resets or with an upgrade: ` + pricing},
+		{"reset time in the right shape but not a date", clientError{StatusCode: 429, Body: `{"limit_type":"monthly_governed_events","plan_display_name":"Hosted Team","period_resets_at":"9999-99-99T99:99:99Z"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Team limit reached; it resumes after the limit resets or with an upgrade: ` + pricing},
+		{"hostile plan name, reset time and upgrade_url are not printed raw", clientError{StatusCode: 429, Body: `{"error":"x","limit_type":"monthly_governed_events","plan_display_name":"Hosted\u001b[31m Team‮ <script>  extra words that run well past forty characters","period_resets_at":"2027-01-01T00:00:00Z\nrm -rf","upgrade_url":"https://getaxonflow.com.evil.example/pay"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted31m Team script extra words that r limit reached; it resumes after the limit resets or with an upgrade: ` + pricing},
+		{"an upgrade host label starting with a hyphen is not printed", clientError{StatusCode: 429, Body: `{"limit_type":"monthly_governed_events","plan_display_name":"Hosted Team","upgrade_url":"https://-evil.getaxonflow.com/pay"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Team limit reached; it resumes after the limit resets or with an upgrade: ` + pricing},
+		{"a valid getaxonflow.com upgrade_url is printed", clientError{StatusCode: 429, Body: `{"limit_type":"monthly_governed_events","plan_display_name":"Hosted Team","upgrade_url":"https://portal.getaxonflow.com/hosted/upgrade?plan=hosted_scale"}`},
+			`policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Team limit reached; it resumes after the limit resets or with an upgrade: https://portal.getaxonflow.com/hosted/upgrade?plan=hosted_scale`},
+		{"a feature gate gets the plain wording", clientError{StatusCode: 403, Body: `{"error":"x","limit_type":"feature_pro_only","plan_display_name":"Hosted Starter","period_resets_at":"2027-01-01T00:00:00Z","upgrade_url":"https://getaxonflow.com/saas-pricing/"}`},
+			`policy service refused the request (HTTP 403, limit_type "feature_pro_only"). This tool call was refused: Hosted Starter reached a limit.`},
+		{"a feature gate on a 429 gets the plain wording too", clientError{StatusCode: 429, Body: `{"limit_type":"feature_case_workflows","plan_display_name":"Free","period_resets_at":"2027-01-01T00:00:00Z"}`},
+			`policy service refused the request (HTTP 429, limit_type "feature_case_workflows"). This tool call was refused: Free reached a limit.`},
+		{"a plan name with nothing printable falls back", clientError{StatusCode: 429, Body: `{"error":"quota","limit_type":"daily_quota","plan_display_name":"‮<>!"}`},
+			`policy service refused the request: a rate limit was reached (HTTP 429, limit_type "daily_quota"): quota`},
+		{"older server without plan_display_name keeps the current wording", clientError{StatusCode: 429, Body: wireDailyQuota429, RetryAfter: "3600"},
+			`policy service refused the request: a rate limit was reached (HTTP 429, limit_type "daily_quota", resets at 2026-09-17T00:00:00Z, retry after 3600 s): Daily request limit reached. Resets at midnight UTC.`},
+		{"a 402 is not described as a plan limit", clientError{StatusCode: 402, Body: `{"error":"no plan","plan_display_name":"Hosted Team"}`},
+			"policy service refused the request: a tier limit of this deployment was reached (HTTP 402): no plan"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := tc.ce
+			if got := refusalMessage("policy service", &ce); got != tc.want {
+				t.Errorf("refusalMessage:\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefusalMessage_OversizedPlanFieldsAreNotPrinted(t *testing.T) {
+	huge := strings.Repeat(":", 1<<20)
+	hugePath := strings.Repeat("a", 900*1024)
+	cases := []struct{ name, field, value string }{
+		{"1 MB reset time", "period_resets_at", "2027-01-01T" + huge + "Z"},
+		{"900 KB upgrade path", "upgrade_url", "https://getaxonflow.com/" + hugePath},
+		{"201-byte upgrade url", "upgrade_url", "https://getaxonflow.com/" + strings.Repeat("a", 201-len("https://getaxonflow.com/"))},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]string{"limit_type": "monthly_governed_events", "plan_display_name": "Hosted Team", tc.field: tc.value})
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := refusalMessage("policy service", &clientError{StatusCode: 429, Body: string(body)})
+			want := `policy service refused the request (HTTP 429, limit_type "monthly_governed_events"). This tool call was refused: Hosted Team limit reached; it resumes after the limit resets or with an upgrade: https://getaxonflow.com/saas-pricing/`
+			if got != want {
+				t.Errorf("refusalMessage (%d bytes):\n got: %.400s\nwant: %s", len(got), got, want)
+			}
+			// The JSON-RPC error the client receives stays small.
+			raw, err := json.Marshal(errorResponse(json.RawMessage(`1`), codePolicyUnavailable, got))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(raw) > 1024 || strings.Contains(string(raw), tc.value) {
+				t.Errorf("JSON-RPC message is %d bytes or carries the raw value", len(raw))
+			}
+		})
+	}
+	// A 200-byte upgrade url is still accepted.
+	ok := "https://getaxonflow.com/" + strings.Repeat("a", 200-len("https://getaxonflow.com/"))
+	if _, _, u := planFields(`{"upgrade_url":"` + ok + `"}`); u != ok {
+		t.Errorf("200-byte upgrade url rejected")
+	}
+}
+
+func TestResponseGovernanceRefusal_IgnoresPlanFields(t *testing.T) {
+	got := responseGovernanceRefusalMessage(&clientError{StatusCode: 429, Body: wireHostedTeamMonthly429})
+	if strings.Contains(got, "Hosted Team") || strings.Contains(got, "saas-pricing") {
+		t.Fatalf("response governance must not read the error body: %s", got)
+	}
+}
+
+func TestRefusalMessage_FeatureGateNeverPrintsAResetTime(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ce   clientError
+		want string
+	}{
+		{"older server", clientError{StatusCode: 403, Body: `{"error":"x","limit_type":"feature_pro_only","resets_at":"2027-01-01T00:00:00Z"}`},
+			`policy service refused the request: a tier limit was reached (HTTP 403, limit_type "feature_pro_only"): x`},
+		{"plan named", clientError{StatusCode: 403, Body: `{"error":"x","limit_type":"feature_pro_only","plan_display_name":"Hosted Starter","resets_at":"2027-01-01T00:00:00Z","period_resets_at":"2027-01-01T00:00:00Z"}`},
+			`policy service refused the request (HTTP 403, limit_type "feature_pro_only"). This tool call was refused: Hosted Starter reached a limit.`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ce := tc.ce
+			got := refusalMessage("policy service", &ce)
+			if got != tc.want || strings.Contains(got, "resets") {
+				t.Errorf("refusalMessage:\n got: %s\nwant: %s", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRefusalMessage_InvalidResetsAtIsNotEchoed(t *testing.T) {
+	for _, v := range []string{
+		"2027-01-01T" + strings.Repeat(":", 1<<20) + "Z",
+		"2027-01-01T:Z",
+		"9999-99-99T99:99:99Z",
+		"2027-02-29T00:00:00Z",
+		"tomorrow-ish",
+	} {
+		body, err := json.Marshal(map[string]string{"error": "quota", "limit_type": "daily_quota", "resets_at": v})
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := refusalMessage("policy service", &clientError{StatusCode: 429, Body: string(body)})
+		want := `policy service refused the request: a rate limit was reached (HTTP 429, limit_type "daily_quota"): quota`
+		if got != want {
+			t.Errorf("resets_at %.40q:\n got: %.400s\nwant: %s", v, got, want)
+		}
+	}
+}
+
+func TestValidResetTime_DatesAndOffsets(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"2027-01-01T00:00:00Z", true},
+		{"2028-02-29T00:00:00Z", true},
+		{"2027-02-29T00:00:00Z", false},
+		{"2027-02-31T00:00:00Z", false},
+		{"2027-01-01T00:00:00+23:59", true},
+		{"2027-01-01T00:00:00-05:30", true},
+		{"2027-01-01T00:00:00+24:00", false},
+		{"2027-01-01T00:00:00+99:99", false},
+		{"2027-01-01T00:00:00+12:60", false},
+	} {
+		if got := validResetTime(tc.in); got != tc.want {
+			t.Errorf("validResetTime(%q) = %v, want %v", tc.in, got, tc.want)
 		}
 	}
 }

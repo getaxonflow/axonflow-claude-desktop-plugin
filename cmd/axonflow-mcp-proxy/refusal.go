@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"strings"
 	"time"
 	"unicode"
@@ -31,7 +32,26 @@ const maxRefusalTextRunes = 300
 // credential rejection into a -32001 policy deny.
 func refusalMessage(subject string, ce *clientError) string {
 	said, limitType, resetsAt := platformErrorText(ce.Body)
+	// A feature gate is not a period limit, so it never prints a reset time.
+	if strings.HasPrefix(limitType, "feature_") {
+		resetsAt = ""
+	}
 	limit := limitSuffix(limitType, resetsAt, ce.RetryAfter)
+	plan, periodResetsAt, upgradeURL := planFields(ce.Body)
+	if plan != "" && (ce.StatusCode == 429 || (limitType != "" && ce.StatusCode != 401 && ce.StatusCode != 402)) {
+		// A server that names the plan gets a notice that names it. An older
+		// server (no plan_display_name) keeps the wording below, unchanged.
+		// The proxy fails closed, so the notice says the call was refused.
+		// A feature gate is not a period limit: no reset, no resume time.
+		if strings.HasPrefix(limitType, "feature_") {
+			return fmt.Sprintf("%s refused the request (HTTP %d%s). This tool call was refused: %s reached a limit.", subject, ce.StatusCode, limit, plan)
+		}
+		resumes := "after the limit resets"
+		if periodResetsAt != "" && limitType != "per_minute" && limitType != "rate_limited" {
+			resumes = "at " + periodResetsAt
+		}
+		return fmt.Sprintf("%s refused the request (HTTP %d%s). This tool call was refused: %s limit reached; it resumes %s or with an upgrade: %s", subject, ce.StatusCode, limit, plan, resumes, upgradeURL)
+	}
 	switch {
 	case ce.StatusCode == 401:
 		return fmt.Sprintf("%s rejected the proxy's credentials (HTTP 401): %s. Check AXONFLOW_CLIENT_ID, AXONFLOW_CLIENT_SECRET and AXONFLOW_USER_TOKEN", subject, strings.TrimRight(said, "."))
@@ -108,6 +128,72 @@ func platformErrorText(body string) (text, limitType, resetsAt string) {
 	return text, limitType, resetsAt
 }
 
+// hostedPricingURL is printed when the envelope's upgrade_url is absent or not
+// an https getaxonflow.com link.
+const hostedPricingURL = "https://getaxonflow.com/saas-pricing/"
+
+var (
+	resetTimePattern  = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-]([01][0-9]|2[0-3]):[0-5][0-9])$`)
+	upgradeURLPattern = regexp.MustCompile(`^https://([a-z0-9][a-z0-9-]*\.)*getaxonflow\.com(/[A-Za-z0-9._~/?=&%-]*)?$`)
+)
+
+// maxResetTimeLen and maxUpgradeURLLen cap a server value before it is
+// matched, so an oversized value is rejected without being scanned.
+const (
+	maxResetTimeLen  = 40
+	maxUpgradeURLLen = 200
+)
+
+// validResetTime reports whether s is a reset time that may be printed: at
+// most 40 bytes, the exact RFC 3339 shape with an offset of at most 23:59, and
+// a real date and time (time.Parse rejects 2027-02-29 and 02-31; the pattern
+// rejects offsets such as +24:00 and +12:60, which time.Parse accepts).
+func validResetTime(s string) bool {
+	if len(s) > maxResetTimeLen || !resetTimePattern.MatchString(s) {
+		return false
+	}
+	_, err := time.Parse(time.RFC3339Nano, s)
+	return err == nil
+}
+
+// planFields reads the plan fields of a Hosted limit envelope, each checked
+// before it can be printed: plan_display_name keeps only ASCII letters, digits
+// and single spaces (at most 40 characters, "" when nothing is left);
+// period_resets_at is kept only when validResetTime accepts it; upgrade_url
+// only when it is at most 200 bytes and an https link on getaxonflow.com, and
+// the Hosted pricing page otherwise. A raw server value is never returned.
+func planFields(body string) (plan, periodResetsAt, upgradeURL string) {
+	upgradeURL = hostedPricingURL
+	var parsed map[string]json.RawMessage
+	if json.Unmarshal([]byte(body), &parsed) != nil {
+		return "", "", upgradeURL
+	}
+	plan = cleanPlanName(jsonString(parsed["plan_display_name"]))
+	if p := jsonString(parsed["period_resets_at"]); validResetTime(p) {
+		periodResetsAt = p
+	}
+	if u := jsonString(parsed["upgrade_url"]); len(u) <= maxUpgradeURLLen && upgradeURLPattern.MatchString(u) {
+		upgradeURL = u
+	}
+	return plan, periodResetsAt, upgradeURL
+}
+
+// cleanPlanName keeps only [A-Za-z0-9 ] from a plan name, collapses and trims
+// spaces, and caps the result at 40 characters.
+func cleanPlanName(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'A' && r <= 'Z') || (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == ' ' {
+			b.WriteRune(r)
+		}
+	}
+	out := strings.Join(strings.Fields(b.String()), " ")
+	if len(out) > 40 {
+		out = strings.TrimSpace(out[:40])
+	}
+	return out
+}
+
 // jsonIsString reports whether a raw JSON value is a string. A JSON null is
 // not: encoding/json decodes null into a string without an error.
 func jsonIsString(raw json.RawMessage) bool {
@@ -126,20 +212,17 @@ func jsonString(raw json.RawMessage) string {
 }
 
 // limitSuffix renders `, limit_type "daily_quota", resets at <time>, retry
-// after 30 s` from whichever parts are present. A resets_at that is not an
-// RFC 3339 time is quoted as given and marked; a Retry-After that is not a
+// after 30 s` from whichever parts are present. A resets_at that
+// validResetTime rejects is omitted, never echoed; a Retry-After that is not a
 // whole number of seconds is omitted.
 func limitSuffix(limitType, resetsAt, retryAfter string) string {
 	var parts []string
 	if limitType != "" {
 		parts = append(parts, fmt.Sprintf("limit_type %q", limitType))
 	}
-	if resetsAt != "" {
-		if _, err := time.Parse(time.RFC3339, resetsAt); err == nil {
-			parts = append(parts, "resets at "+resetsAt)
-		} else {
-			parts = append(parts, fmt.Sprintf("resets_at %q (not a date)", resetsAt))
-		}
+	// A resets_at that is not a valid reset time is not printed at all.
+	if validResetTime(resetsAt) {
+		parts = append(parts, "resets at "+resetsAt)
 	}
 	if ra := strings.TrimSpace(retryAfter); ra != "" && isAllDigits(ra) {
 		parts = append(parts, "retry after "+ra+" s")
